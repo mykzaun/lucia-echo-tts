@@ -44,6 +44,7 @@ RUN pip install --no-cache-dir \
         tqdm \
         simplejson \
         sortedcontainers \
+        matplotlib \
         demucs \
         runpod \
     && pip install --no-cache-dir --no-deps voxcpm==2.0.3
