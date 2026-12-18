@@ -4,28 +4,51 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HF_HOME=/app/hf_cache \
     HF_HUB_CACHE=/app/hf_cache/hub \
-    HF_HUB_ENABLE_HF_TRANSFER=1
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    TORCH_HOME=/app/torch_cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
         libsndfile1 \
+        ffmpeg \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Clone Echo-TTS (pinned shallow clone) and install lightweight pure-Python deps (no torchcodec/gradio bloat)
+# 1. Clone Echo-TTS, TCG-VoxCPM2 (for nv_tags.py), and Seed-VC
 RUN git clone --depth 1 https://github.com/jordandare/echo-tts.git /app/echo-tts \
-    && pip install --no-cache-dir \
+    && git clone --depth 1 https://github.com/coding-sharks/TCG-VoxCPM2.git /app/tcg-voxcpm2 \
+    && git clone --depth 1 https://github.com/Plachtaa/seed-vc.git /app/seed-vc
+
+# 2. Install unified runtime dependencies for Echo-TTS + TCG-VoxCPM2 + Seed-VC + Demucs vocal isolation
+#    Install voxcpm without heavy gradio/spaces/datasets bloat, plus exact runtime deps for all 3 engines.
+RUN pip install --no-cache-dir \
         huggingface-hub \
         hf_transfer \
         numpy \
+        scipy \
         safetensors \
         einops \
         soundfile \
-        runpod
+        librosa \
+        transformers \
+        accelerate \
+        munch \
+        pyyaml \
+        inflect \
+        addict \
+        wetext \
+        argbind \
+        pydantic \
+        tqdm \
+        simplejson \
+        sortedcontainers \
+        demucs \
+        runpod \
+    && pip install --no-cache-dir --no-deps voxcpm==2.0.3
 
-# Patch Echo-TTS inference.py to use soundfile instead of torchcodec (zero FFmpeg/ABI issues)
+# 3. Patch Echo-TTS inference.py to use soundfile instead of torchcodec (zero ABI issues)
 RUN python - <<'PY'
 from pathlib import Path
 inf = Path("/app/echo-tts/inference.py")
@@ -54,19 +77,76 @@ replacement = (
 inf.write_text(txt.replace(old, replacement, 1), encoding="utf-8")
 PY
 
-# Bake Echo-TTS + Fish S1-DAC weights (~5.6 GB) into image for 5s FlashBoot cold starts and zero runtime downloads
+# 4. Bake ALL weights for offline FlashBoot cold starts:
+#    - Echo-TTS + Fish S1-DAC (~5.6 GB)
+#    - TCG-VoxCPM2 48 kHz NV-tag TTS (~5.0 GB)
+#    - Seed-VC 44.1 kHz F0 expressive VC + 22 kHz speech VC + RMVPE + CAMPPlus + BigVGAN + Whisper-Small (~2.2 GB)
+#    - Demucs htdemucs vocal separator (~84 MB)
 RUN python - <<'PY'
-from huggingface_hub import hf_hub_download
+import os
+from huggingface_hub import hf_hub_download, snapshot_download
+
+# Echo-TTS
 for repo, fname in [
     ("jordand/echo-tts-base", "pytorch_model.safetensors"),
     ("jordand/echo-tts-base", "pca_state.safetensors"),
     ("jordand/fish-s1-dac-min", "pytorch_model.safetensors"),
 ]:
     p = hf_hub_download(repo, fname)
-    print(f"Cached {repo}/{fname} -> {p}", flush=True)
+    print(f"[bake] {repo}/{fname} -> {p}", flush=True)
+
+# TCG-VoxCPM2 (48 kHz voice cloning with 16 native [moan]/[gasp]/[breath]/[sigh] tags)
+p = snapshot_download("airguoqiang/TCG-VoxCPM2")
+print(f"[bake] airguoqiang/TCG-VoxCPM2 -> {p}", flush=True)
+
+# Seed-VC checkpoints (cached into /app/seed-vc/checkpoints so load_custom_model_from_hf hits local cache)
+ckpt_dir = "/app/seed-vc/checkpoints"
+os.makedirs(ckpt_dir, exist_ok=True)
+for repo, fname in [
+    ("Plachta/Seed-VC", "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth"),
+    ("Plachta/Seed-VC", "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml"),
+    ("Plachta/Seed-VC", "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth"),
+    ("Plachta/Seed-VC", "config_dit_mel_seed_uvit_whisper_small_wavenet.yml"),
+    ("lj1995/VoiceConversionWebUI", "rmvpe.pt"),
+    ("funasr/campplus", "campplus_cn_common.bin"),
+]:
+    p = hf_hub_download(repo, fname, cache_dir=ckpt_dir)
+    print(f"[bake] {repo}/{fname} -> {p}", flush=True)
+
+for repo in [
+    "nvidia/bigvgan_v2_44khz_128band_512x",
+    "nvidia/bigvgan_v2_22khz_80band_256x",
+    "openai/whisper-small",
+]:
+    p = snapshot_download(repo)
+    print(f"[bake] {repo} -> {p}", flush=True)
+
+# Demucs vocal separator (~84 MB)
+from demucs.pretrained import get_model
+_ = get_model("htdemucs")
+print("[bake] demucs htdemucs cached", flush=True)
 PY
 
 ENV HF_HUB_OFFLINE=1
+
+# 5. Build-time offline import smoke test across all 3 engines
+RUN python - <<'PY'
+import sys
+sys.path.insert(0, "/app/echo-tts")
+sys.path.insert(0, "/app/tcg-voxcpm2")
+sys.path.insert(0, "/app/seed-vc")
+import inference as echo_inf
+from voxcpm import VoxCPM
+from nv_tags import to_model_text, TAG_TOKENS
+from modules.commons import build_model, load_checkpoint, recursive_munch
+from modules.rmvpe import RMVPE
+from modules.campplus.DTDNN import CAMPPlus
+from modules.bigvgan import bigvgan
+from demucs.pretrained import get_model
+txt, unk = to_model_text("[breath] Mmm... [moan] right there [gasp]")
+assert not unk, f"Unknown tags: {unk}"
+print("[smoke] ALL 3 ENGINES + DEMUCS VERIFIED:", txt, flush=True)
+PY
 
 COPY handler.py /app/handler.py
 
