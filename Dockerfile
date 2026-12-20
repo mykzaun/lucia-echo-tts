@@ -45,11 +45,18 @@ RUN pip install --no-cache-dir \
         simplejson \
         sortedcontainers \
         matplotlib \
-        descript-audio-codec==1.0.0 \
+        julius \
+        flatten-dict \
+        rich \
+        protobuf \
+        ffmpy \
         pydub \
         demucs \
         runpod \
-    && pip install --no-cache-dir --no-deps voxcpm==2.0.3
+    && pip install --no-cache-dir --no-deps \
+        voxcpm==2.0.3 \
+        descript-audio-codec==1.0.0 \
+        descript-audiotools==0.7.2
 
 # 3. Patch Echo-TTS inference.py to use soundfile instead of torchcodec (zero ABI issues)
 RUN python - <<'PY'
@@ -146,7 +153,9 @@ from modules.rmvpe import RMVPE
 from modules.campplus.DTDNN import CAMPPlus
 from modules.bigvgan import bigvgan
 from modules.audio import mel_spectrogram
+import modules.flow_matching, modules.length_regulator, modules.diffusion_transformer, modules.wavenet
 import dac, pydub
+from dac.nn.layers import Snake1d
 from demucs.pretrained import get_model
 txt, unk = to_model_text("[breath] Mmm... [moan] right there [gasp]")
 assert not unk, f"Unknown tags: {unk}"
