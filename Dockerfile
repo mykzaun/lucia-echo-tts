@@ -50,6 +50,14 @@ RUN pip install --no-cache-dir \
         rich \
         protobuf \
         ffmpy \
+        importlib-resources \
+        pyloudnorm \
+        ipython \
+        pystoi \
+        torch-stoi \
+        markdown2 \
+        randomname \
+        tensorboard \
         pydub \
         demucs \
         runpod \
