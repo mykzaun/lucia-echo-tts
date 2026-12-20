@@ -45,6 +45,8 @@ RUN pip install --no-cache-dir \
         simplejson \
         sortedcontainers \
         matplotlib \
+        descript-audio-codec==1.0.0 \
+        pydub \
         demucs \
         runpod \
     && pip install --no-cache-dir --no-deps voxcpm==2.0.3
@@ -143,6 +145,8 @@ from modules.commons import build_model, load_checkpoint, recursive_munch
 from modules.rmvpe import RMVPE
 from modules.campplus.DTDNN import CAMPPlus
 from modules.bigvgan import bigvgan
+from modules.audio import mel_spectrogram
+import dac, pydub
 from demucs.pretrained import get_model
 txt, unk = to_model_text("[breath] Mmm... [moan] right there [gasp]")
 assert not unk, f"Unknown tags: {unk}"
