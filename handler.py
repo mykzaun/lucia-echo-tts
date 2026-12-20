@@ -13,10 +13,12 @@ Engines (selected via `input.engine`, default `"echo_tts"` for 100% backwards co
 from __future__ import annotations
 
 import base64
+import contextlib
 import gc
 import io
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -175,16 +177,26 @@ def _get_seedvc_models(f0_condition: bool = True):
 
         campplus_ckpt = hf_hub_download("funasr/campplus", "campplus_cn_common.bin", cache_dir=ckpt_dir)
         campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
-        campplus_model.load_state_dict(torch.load(campplus_ckpt, map_location="cpu"))
+        campplus_model.load_state_dict(torch.load(campplus_ckpt, map_location="cpu", weights_only=False))
         campplus_model.eval().to(device)
 
         bigvgan_name = model_params.vocoder.name
-        vocoder_fn = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=False)
-        vocoder_fn.remove_weight_norm()
+        bigvgan_cfg = hf_hub_download(bigvgan_name, "config.json")
+        bigvgan_ckpt = hf_hub_download(bigvgan_name, "bigvgan_generator.pt")
+        h = bigvgan.load_hparams_from_json(bigvgan_cfg)
+        vocoder_fn = bigvgan.BigVGAN(h, use_cuda_kernel=False)
+        ckpt_dict = torch.load(bigvgan_ckpt, map_location="cpu", weights_only=False)
+        try:
+            vocoder_fn.load_state_dict(ckpt_dict["generator"])
+            vocoder_fn.remove_weight_norm()
+        except RuntimeError:
+            vocoder_fn.remove_weight_norm()
+            vocoder_fn.load_state_dict(ckpt_dict["generator"])
         vocoder_fn = vocoder_fn.eval().to(device)
 
         whisper_name = model_params.speech_tokenizer.name
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
+        whisper_dtype = torch.float16 if device.type == "cuda" else torch.float32
+        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=whisper_dtype).to(device)
         del whisper_model.decoder
         whisper_fe = AutoFeatureExtractor.from_pretrained(whisper_name)
 
@@ -254,6 +266,23 @@ def _isolate_vocals_demucs(wav_mono: np.ndarray, sr: int) -> np.ndarray:
     if float(np.max(np.abs(out))) < 0.01:
         return wav_mono
     return out
+
+
+def _load_audio_mono(path: str, target_sr: int) -> np.ndarray:
+    """Decode any audio container (.wav, .m4a, .mp3, .ogg, .mp4) cleanly to mono float32 at target_sr."""
+    try:
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+        mono = data.mean(axis=1)
+        if sr != target_sr:
+            mono = librosa.resample(mono, orig_sr=sr, target_sr=target_sr)
+        return np.asarray(mono, dtype=np.float32)
+    except Exception:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", path, "-ac", "1", "-ar", str(target_sr), "-f", "f32le", "-"],
+            capture_output=True,
+            check=True,
+        )
+        return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
 def _decode_b64_to_tmp(b64_data: str, suffix: str = ".wav") -> str:
@@ -504,8 +533,8 @@ def _handle_seed_vc(inp: dict) -> dict:
         src_path = _decode_b64_to_tmp(src_b64, suffix=src_ext)
         ref_path = _decode_b64_to_tmp(ref_b64, suffix=ref_ext)
 
-        source_np, _ = librosa.load(src_path, sr=sr, mono=True)
-        ref_np, _ = librosa.load(ref_path, sr=sr, mono=True)
+        source_np = _load_audio_mono(src_path, sr)
+        ref_np = _load_audio_mono(ref_path, sr)
 
         if isolate_vocals:
             source_np = _isolate_vocals_demucs(source_np, sr)
@@ -577,7 +606,12 @@ def _handle_seed_vc(inp: dict) -> dict:
             c_chunk = cond[:, processed : processed + max_src]
             is_last = processed + max_src >= cond.size(1)
             cat_cond = torch.cat([prompt_cond, c_chunk], dim=1)
-            with torch.autocast(device_type=device.type, dtype=torch.float16):
+            amp_ctx = (
+                torch.autocast(device_type="cuda", dtype=torch.float16)
+                if device.type == "cuda"
+                else contextlib.nullcontext()
+            )
+            with amp_ctx:
                 vc_tgt = model.cfm.inference(
                     cat_cond,
                     torch.LongTensor([cat_cond.size(1)]).to(device),

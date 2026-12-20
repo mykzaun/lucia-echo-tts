@@ -172,4 +172,35 @@ PY
 
 COPY handler.py /app/handler.py
 
+# 6. End-to-end offline Seed-VC + htdemucs + BigVGAN + .m4a decode smoke test (runs on top layer only -> 100% cache hit above)
+RUN python - <<'PY'
+import base64, subprocess, tempfile, numpy as np, soundfile as sf
+import handler
+
+sr = 44100
+t = np.linspace(0, 0.6, int(sr * 0.6), endpoint=False, dtype=np.float32)
+sig = (0.25 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+
+with tempfile.TemporaryDirectory() as td:
+    ref_wav = f"{td}/ref.wav"
+    src_wav = f"{td}/src.wav"
+    src_m4a = f"{td}/src.m4a"
+    sf.write(ref_wav, sig, sr)
+    sf.write(src_wav, sig, sr)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src_wav, "-c:a", "aac", src_m4a], check=True)
+    res = handler._handle_seed_vc({
+        "source_audio_b64": base64.b64encode(open(src_m4a, "rb").read()).decode("ascii"),
+        "source_audio_ext": ".m4a",
+        "ref_audio_b64": base64.b64encode(open(ref_wav, "rb").read()).decode("ascii"),
+        "ref_audio_ext": ".wav",
+        "f0_condition": True,
+        "isolate_vocals": True,
+        "diffusion_steps": 2,
+    })
+    assert res.get("ok"), f"Seed-VC smoke test failed: {res}"
+    wav_bytes = base64.b64decode(res["audio_b64"])
+    assert len(wav_bytes) > 1000 and res["sample_rate"] == 44100, f"Bad output: {len(wav_bytes)}"
+    print(f"[smoke] SEED-VC + HTDEMUCS + BIGVGAN + M4A E2E VERIFIED ({res['duration_sec']}s, {len(wav_bytes)} bytes)", flush=True)
+PY
+
 CMD ["python", "-u", "/app/handler.py"]
